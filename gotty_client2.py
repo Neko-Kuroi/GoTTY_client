@@ -87,8 +87,8 @@ async def fetch_auth_token(ws_url, headers, has_credentials):
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers) as resp:
-                if resp.status == 401:
-                    raise AuthError("HTTP 401 Unauthorized - check credentials")
+                if resp.status in (401, 403):
+                    raise AuthError(f"HTTP {resp.status} - check credentials")
                 if resp.status == 404 and not has_credentials:
                     debug_print("auth_token.js not found - assuming no auth")
                     return None
@@ -117,6 +117,8 @@ async def main_session(ws, auth_token):
 
     stdin_queue = asyncio.Queue()
     resize_event = asyncio.Event()
+    user_quit = False    # send_input ended via the exit key
+    prefix_sent = False  # input before the exit key was sent in the same chunk
     # Stdin chunks can split a multibyte character; decode incrementally.
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     tasks = []
@@ -141,6 +143,7 @@ async def main_session(ws, auth_token):
                 pass
 
     async def send_input():
+        nonlocal user_quit, prefix_sent
         while True:
             data = await stdin_queue.get()
             if not data:
@@ -148,11 +151,13 @@ async def main_session(ws, auth_token):
                 return
             if EXIT_KEY in data:
                 debug_print("Exit key (Ctrl+]) pressed")
+                user_quit = True
                 # Send any bytes before the key so they aren't lost.
                 prefix = data.split(EXIT_KEY, 1)[0]
                 text = decoder.decode(prefix)
                 if text:
                     await send_message("1", text)
+                    prefix_sent = True
                 return
             text = decoder.decode(data)
             if text:
@@ -198,9 +203,10 @@ async def main_session(ws, auth_token):
                 debug_print("<- Pong")
             elif msg_type == b"3":  # SetWindowTitle (plain text)
                 title = msg_data.decode("utf-8", errors="replace")
-                # Strip control chars/newlines so the OSC sequence can't inject
-                # terminator bytes (\007) or move the cursor.
-                title = re.sub(r"[^\x20-\x7e]+", " ", title)
+                # Strip only control chars (incl. \007, ESC, newlines) so the
+                # OSC sequence can't be terminated or inject cursor moves.
+                # Non-ASCII text (e.g. Japanese titles) is kept as-is.
+                title = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", title)
                 sys.stdout.write(f"\033]0;{title}\007")
                 sys.stdout.flush()
             elif msg_type == b"4":  # SetPreferences
@@ -221,11 +227,17 @@ async def main_session(ws, auth_token):
         await ws.send(json.dumps({"AuthToken": auth_token} if auth_token else {}))
         await send_size()
 
-        tasks = [asyncio.create_task(c) for c in
-                 (send_input(), send_ping(), recv_output(), resize_watcher())]
+        send_task = asyncio.create_task(send_input())
+        recv_task = asyncio.create_task(recv_output())
+        tasks = [send_task, asyncio.create_task(send_ping()), recv_task,
+                 asyncio.create_task(resize_watcher())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in done:
             t.result()  # re-raise ConnectionClosed etc. so the caller can retry
+        if user_quit and prefix_sent:
+            # Grace period so the server can process the prefix input
+            # and return its output before the close kills the process.
+            await asyncio.wait({recv_task}, timeout=0.5)
     finally:
         for t in tasks:
             t.cancel()
@@ -263,6 +275,13 @@ async def connect_with_retry(uri, max_retries, username=None, password=None):
         except (AuthError, InvalidURI):
             raise  # retrying will not help
         except (OSError, InvalidHandshake, ConnectionClosed, asyncio.TimeoutError) as e:
+            # A handshake rejected with 401/403 is an auth failure on every
+            # websockets generation (status on e.response in current ones,
+            # on the exception itself in legacy ones); never retry it.
+            code = getattr(getattr(e, "response", None), "status_code", None) \
+                or getattr(e, "status_code", None)
+            if code in (401, 403):
+                raise AuthError(f"HTTP {code} on WebSocket handshake") from e
             msg = "Session disconnected" if isinstance(e, ConnectionClosed) else str(e)
             if attempt < max_retries - 1:
                 wait = 2 ** attempt
@@ -279,6 +298,10 @@ def main():
     global DEBUG
     args = parse_args()
     DEBUG = args.debug
+
+    if bool(args.username) != bool(args.password):
+        print("❌ --username and --password must be given together.", file=sys.stderr)
+        sys.exit(2)
 
     if not sys.stdin.isatty():
         print("❌ stdin is not a TTY.", file=sys.stderr)
